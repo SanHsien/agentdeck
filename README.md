@@ -154,3 +154,7 @@ agentdeck 是 [`aqua5230/usage`](https://github.com/aqua5230/usage) 的修改版
 ## 授權
 
 **AGPL-3.0-only**。本 repo 是 `aqua5230/usage` 的衍生作品，保留上游著作權與授權聲明；本 fork 的修改同樣依 AGPL-3.0-only 發布。完整條款見 [`LICENSE`](LICENSE)，修改與來源聲明見 [`NOTICE.md`](NOTICE.md)。
+
+---
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/SanHsien)
