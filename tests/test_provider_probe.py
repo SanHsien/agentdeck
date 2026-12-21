@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from typing import Any
 
 import pytest
@@ -94,3 +95,33 @@ def test_the_probe_reports_all_three_providers_against_the_real_machine() -> Non
     for health in healths:
         assert isinstance(health.state, provider_health.HealthState)
         assert health.reason_key.startswith("health_")
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_antigravity_health_only_checks_that_the_agy_executable_exists(
+    monkeypatch: pytest.MonkeyPatch, found: bool
+) -> None:
+    """The doctor never reads a credential or runs the CLI; it only looks for agy."""
+    from providers import agy_quota_probe
+    from state import menubar_prefs
+
+    seen: dict[str, Any] = {}
+
+    def fake_health(**kwargs: Any) -> provider_health.ProviderHealth:
+        seen.update(kwargs)
+        return provider_health.ProviderHealth("antigravity", provider_health.HealthState.READY, "x")
+
+    monkeypatch.setattr(
+        agy_quota_probe, "find_agy", lambda: "/fake/agy" if found else None
+    )
+    monkeypatch.setattr(menubar_prefs, "_hide_agy_enabled", lambda: False)
+    monkeypatch.setattr(provider_health, "antigravity_health", fake_health)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_k: pytest.fail("the doctor must not run the CLI"),
+    )
+
+    provider_probe._antigravity_health(0.0)
+
+    assert seen["credentials_found"] is found

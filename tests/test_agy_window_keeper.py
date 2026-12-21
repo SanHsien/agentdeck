@@ -15,7 +15,7 @@ from typing import Any, cast
 import pytest
 
 from providers import agy_quota_probe, agy_window_keeper
-from providers.agy_quota_probe import AgyQuotaWindow
+from providers.agy_quota_probe import AgyQuotaResult, AgyQuotaWindow
 from state import menubar_agy
 from state.menubar_state import AgyStaleState, QuotaRowState
 
@@ -56,31 +56,27 @@ def isolated_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def isolated_cli_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(agy_window_keeper, "AGY_CLI_SIGNED_OUT_PATH", tmp_path / "signed-out")
-    monkeypatch.setattr(agy_quota_probe, "_read_token_file", lambda: None)
-    monkeypatch.setattr(agy_quota_probe, "_read_windows_credential", lambda: None)
+    monkeypatch.setattr(
+        agy_quota_probe, "probe_quota", lambda *_a, **_k: pytest.fail("unexpected quota probe"),
+    )
 
 
-def test_signed_out_keeper_waits_for_changed_credential(
+_QUOTA_OK = AgyQuotaResult(groups=[], fetched_at="2026-12-21T00:00:00+00:00")
+
+
+def test_signed_out_keeper_waits_until_the_cli_proves_it_is_signed_in(
     monkeypatch: pytest.MonkeyPatch, isolated_state: Path,
 ) -> None:
     calls = _arm_ping(monkeypatch)
-    fingerprint = "old"
-    monkeypatch.setattr(agy_window_keeper, "_credential_fingerprint", lambda: fingerprint)
-    agy_window_keeper._mark_cli_signed_out("old")
+    quota: list[AgyQuotaResult | None] = [None]
+    monkeypatch.setattr(agy_quota_probe, "probe_quota", lambda *_a, **_k: quota[0])
+    agy_window_keeper._mark_cli_signed_out()
     agy_window_keeper.maybe_ping(_refresh_result(), mock=False)
     assert calls == []
     assert not isolated_state.exists()
-    fingerprint = "new"
+    quota[0] = _QUOTA_OK
     agy_window_keeper.maybe_ping(_refresh_result(), mock=False)
     assert calls == ["/fake/agy"]
-    assert not agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.exists()
-
-
-def test_sign_in_during_failed_run_does_not_block_new_credential(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agy_window_keeper, "_credential_fingerprint", lambda: "new")
-    agy_window_keeper._mark_cli_signed_out("old")
     assert not agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.exists()
 
 
@@ -88,8 +84,6 @@ def test_sign_in_during_failed_run_does_not_block_new_credential(
 def test_auth_failure_marks_signed_out_without_storing_token(
     monkeypatch: pytest.MonkeyPatch, timeout: bool,
 ) -> None:
-    monkeypatch.setattr(agy_window_keeper, "_credential_fingerprint", lambda: "digest")
-
     def fail_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if timeout:
             raise subprocess.TimeoutExpired(command, 1, output=b"Authentication required")
@@ -101,9 +95,8 @@ def test_auth_failure_marks_signed_out_without_storing_token(
             agy_window_keeper._run_agy_ping("/fake/agy")
     else:
         agy_window_keeper._run_agy_ping("/fake/agy")
-    assert json.loads(agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.read_text()) == {
-        "fingerprint": "digest",
-    }
+    marker = json.loads(agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.read_text())
+    assert list(marker) == ["marked_at"]
 
 
 def test_unknown_marker_keeps_dispatch_cooldown(
@@ -111,31 +104,24 @@ def test_unknown_marker_keeps_dispatch_cooldown(
 ) -> None:
     calls = _arm_ping(monkeypatch)
     agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.write_text("")
-    monkeypatch.setattr(agy_window_keeper, "_credential_fingerprint", lambda: "new")
+    monkeypatch.setattr(agy_quota_probe, "probe_quota", lambda *_a, **_k: _QUOTA_OK)
     agy_window_keeper._save_last_ping(time.time())
     agy_window_keeper.maybe_ping(_refresh_result(), mock=False)
     assert calls == []
 
 
-def test_credential_fingerprint_reads_stored_token_without_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    token = {"access_token": "fixture", "expiry": "2999-01-01T00:00:00Z"}
-    monkeypatch.setattr(agy_quota_probe, "_read_token_file", lambda: {"token": token})
-    monkeypatch.setattr(
-        agy_quota_probe, "_resolve_access_token", lambda *_: pytest.fail("must not refresh"),
-    )
-    before = agy_window_keeper._credential_fingerprint()
-    assert before is not None and len(before) == 64 and "fixture" not in before
-    token["access_token"] = "different-fixture"
-    assert agy_window_keeper._credential_fingerprint() != before
+def test_keeper_no_longer_reads_any_credential() -> None:
+    for name in ("_credential_fingerprint",):
+        assert not hasattr(agy_window_keeper, name)
+    for name in ("_read_token_file", "_read_windows_credential", "_has_usable_token"):
+        assert not hasattr(agy_quota_probe, name)
 
 
-def test_unreadable_credential_keeps_signed_out_gate_closed(
+def test_failed_quota_probe_keeps_signed_out_gate_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.write_text('{"fingerprint":"old"}')
-    monkeypatch.setattr(agy_window_keeper, "_credential_fingerprint", lambda: None)
+    agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.write_text('{"marked_at": 1}')
+    monkeypatch.setattr(agy_quota_probe, "probe_quota", lambda *_a, **_k: None)
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: pytest.fail("must not run"))
     agy_window_keeper._run_agy_ping("/fake/agy")
     assert agy_window_keeper.AGY_CLI_SIGNED_OUT_PATH.exists()

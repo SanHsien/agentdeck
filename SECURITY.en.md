@@ -26,14 +26,12 @@ agentdeck **calls no LLM usage API** — checking your quota never spends your t
 
 **Claude Code and Codex** numbers come entirely from files already on your disk: the status file written by the Claude Code status line hook, and Codex's session logs. Reading either requires no network access at all.
 
-**Antigravity is different, and that deserves to be stated plainly**: its quota does not live on your disk, so agentdeck fetches it over the network.
+**Antigravity is different, and that deserves to be stated plainly**: its quota does not live on your disk, so agentdeck runs the official Antigravity CLI's `agy usage --json` to get it. The CLI makes its own connection; agentdeck itself sends no request to Google.
 
 ### Every outbound connection
 
 | Purpose | Endpoint | When |
 |---|---|---|
-| Antigravity quota | `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` | Polled while the app runs, and only when Antigravity is signed in |
-| Antigravity token refresh | `https://oauth2.googleapis.com/token` | When the locally stored access token expires |
 | Service status alerts | `https://status.claude.com/api/v2/summary.json`<br>`https://status.openai.com/api/v2/summary.json` | Every 5 minutes (`service_status.CACHE_TTL_SECONDS`) |
 | Token price table | `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` | On first need, then every 7 days (`pricing.CACHE_TTL_DAYS`) |
 | Update check | `https://api.github.com/repos/SanHsien/agentdeck/releases/latest` | At most once every 24 hours (`update_gate.AUTO_CHECK_TTL_SECONDS`), and can be turned off from the menu |
@@ -46,10 +44,6 @@ None of these carry your usage data, prompts or conversation content. The status
 
 ### Credential access
 
-To read Antigravity quota, agentdeck reads the OAuth credential the Antigravity CLI already stores on your machine (**Credential Manager** on Windows). The access is read-only: agentdeck never writes or modifies that credential, and never sends it anywhere except Google's own token and quota endpoints — exactly what the Antigravity CLI itself does. **If you do not use Antigravity, agentdeck never reads any credential.**
+agentdeck **never reads, refreshes or forwards** any Antigravity credential (OAuth token): the official `agy` CLI authenticates itself and prints the quota, and agentdeck only reads its stdout. Neither `agy usage` nor the older `agy -p /usage` calls a model.
 
 Claude Code and Codex need no credential access whatsoever.
-
-### About the OAuth client constants in the source
-
-`providers/agy_quota_probe.py` contains a plaintext `_CLIENT_ID` and `_CLIENT_SECRET` (the `GOCSPX-` prefix). **This is not a leaked credential.** Under [RFC 8252](https://datatracker.ietf.org/doc/html/rfc8252), an app installed on a user's machine cannot keep a client secret confidential, so this is a *public client* and not a security boundary. It is not your credential and grants nothing on its own — the authorization comes from the Antigravity OAuth token already on your machine. Secret scanners flag this prefix by design. If Google rotates these constants, the token request fails, the probe returns `None`, and only Antigravity quota disappears.

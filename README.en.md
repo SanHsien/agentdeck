@@ -22,7 +22,7 @@
 
 **agentdeck** is a Windows-only AI coding cockpit. It keeps Claude Code, Codex, Antigravity, and Grok CLI quota visible in the system tray and puts multi-model council sessions, deployable subagent personas, workflow handoff, and local usage reports in the same tool.
 
-Claude Code, Codex, and Grok CLI quota data comes from **files already on your machine**; agentdeck does not call Anthropic, OpenAI, or xAI usage APIs. Antigravity quota is fetched from Google's official quota endpoint using the login state already maintained by the Antigravity CLI.
+Claude Code, Codex, and Grok CLI quota data comes from **files already on your machine**; agentdeck does not call Anthropic, OpenAI, or xAI usage APIs. Antigravity quota comes from running the official Antigravity CLI's `agy usage --json`; agentdeck never reads, refreshes or forwards any OAuth token.
 
 > **Windows-only fork.** This repository is derived from [`aqua5230/usage`](https://github.com/aqua5230/usage) and independently maintained under AGPL-3.0-only. macOS support has been removed; use upstream if you need the macOS menu-bar app.
 
@@ -45,7 +45,7 @@ agentdeck brings that operational state back into the Windows desktop workflow:
 | **Quota cockpit** | System-tray quota, reset countdowns, burn rate, Context Window warnings, and public Claude/Codex service status. |
 | **Local Claude Code / Codex data** | Claude reads a local statusLine snapshot or Claude Desktop's local plan-usage history; Codex reads session / state data under `~/.codex/`. Viewing quota does not consume LLM usage. |
 | **Local Grok CLI data** | Reads the weekly credit snapshot and per-request tokens Grok CLI already writes to `~/.grok/logs/unified.jsonl`. Does not start grok or call an xAI usage API. That source has no session / burn-rate data, so the card shows a single weekly bar. |
-| **Antigravity quota** | Uses the Antigravity CLI's existing local login state to query Google's official quota endpoint; the quota check itself does not consume model usage. |
+| **Antigravity quota** | Runs the official CLI's `agy usage --json` (older CLIs fall back to `agy -p /usage --output-format json`); no OAuth token is read, and the check does not consume model usage. |
 | **AI Council** | Choose participants, models, personas, and debate style; run multiple rounds, intervene between rounds, count consensus, and optionally attach a read-only folder. |
 | **Persona Market** | Open persona definitions live in [`personas/`](personas/); install them into Claude Code, Codex, and Cursor with backup-before-overwrite behavior. |
 | **Workflow helpers** | Progress Concierge, Token Saver, token-waste diagnostics, and optional Windows-scheduled resume after quota reset. |
@@ -81,7 +81,7 @@ agentdeck is local-first, but local-first does not mean fully offline. Each data
 | Claude Code | Reads `~/.claude/agentdeck-status.json`, Claude Desktop's `plan-usage-history.json`, and local project history | No |
 | Codex | Read-only access to `~/.codex/sessions/` / local state | No |
 | Grok CLI | Read-only access to `~/.grok/logs/unified.jsonl` and `~/.grok/config.toml` | No |
-| Antigravity | Uses local CLI auth to query Google's official quota endpoint | Yes |
+| Antigravity | Runs the official CLI's `agy usage --json`; the CLI makes its own connection | Yes |
 | Service health | Public Claude / OpenAI Statuspage endpoints | Yes |
 | Cost estimates | Public pricing data cached locally; built-in fallback when offline | Yes |
 | Update check | This repository's GitHub Releases API | Yes, optional |

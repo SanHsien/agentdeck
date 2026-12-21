@@ -5,17 +5,12 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import shutil
-import sys
-from base64 import b64encode
-from collections.abc import Callable, Iterator
+import subprocess
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from email.message import Message
 from email.utils import format_datetime
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request
 
 import pytest
 
@@ -29,73 +24,26 @@ from providers.agy_quota_probe import (
     find_agy as find_agy,
 )
 
-_TOKEN_URL = agy_quota_probe._TOKEN_URL
-_QUOTA_URL = agy_quota_probe._QUOTA_URL
-
 # A reset time comfortably in the future so minute rounding never flips the sign
 # during a test run; we only assert structure, not the exact countdown.
 _FUTURE_RESET = (datetime.now(UTC) + timedelta(days=7)).isoformat()
 
 
-class _FakeResponse:
-    """Minimal file-like object that json.load can read inside a with-block."""
-
-    def __init__(self, payload: object) -> None:
-        self._data = json.dumps(payload).encode("utf-8")
-
-    def __enter__(self) -> _FakeResponse:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        return None
-
-    def read(self, amt: int | None = None) -> bytes:
-        # Real HTTPResponse.read takes an optional size. A double that refuses
-        # it hides every capped read the production code performs.
-        return self._data if amt is None else self._data[:amt]
-
-
-def _build_urlopen(
-    routing: dict[str, object],
-) -> tuple[Callable[..., _FakeResponse], list[tuple[str, str | None]]]:
-    """Return a fake urlopen plus a log of (url, Authorization) per call."""
-    visited: list[tuple[str, str | None]] = []
-
-    def fake(request: Request, timeout: float = 0.0) -> _FakeResponse:  # noqa: ARG001
-        visited.append((request.full_url, request.get_header("Authorization")))
-        for prefix, payload in routing.items():
-            if request.full_url == prefix:
-                return _FakeResponse(payload)
-        raise AssertionError(f"unexpected request to {request.full_url}")
-
-    return fake, visited
-
-
-def _write_token(
-    path: Path,
-    *,
-    access_token: str = "old-token",
-    refresh_token: str | None = "rt-secret",
-    expiry: datetime | None = None,
-) -> None:
-    token: dict[str, object] = {"access_token": access_token, "token_type": "Bearer"}
-    if refresh_token is not None:
-        token["refresh_token"] = refresh_token
-    token["expiry"] = (expiry or datetime.now(UTC) + timedelta(hours=1)).isoformat()
-    path.write_text(
-        json.dumps({"token": token, "auth_method": "consumer"}),
-        encoding="utf-8",
-    )
+_FAKE_AGY: list[str] = []
 
 
 @pytest.fixture(autouse=True)
-def _reset_token_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    agy_quota_probe._token_cache.clear()
+def _reset_backoff(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """Isolate the cache and give the probe a real (empty) file to stand in for agy."""
+    fake_agy = tmp_path / "agy.exe"
+    fake_agy.touch()
+    _FAKE_AGY[:] = [str(fake_agy)]
+    monkeypatch.setattr(agy_quota_probe, "CACHE_PATH", tmp_path / "agy_quota_cache.json")
     agy_quota_probe._rate_limit_until_monotonic = 0.0
-    monkeypatch.setattr(agy_quota_probe, "_read_macos_credential", lambda: None)
+    agy_quota_probe._usage_subcommand_support.clear()
     yield
-    agy_quota_probe._token_cache.clear()
     agy_quota_probe._rate_limit_until_monotonic = 0.0
+    agy_quota_probe._usage_subcommand_support.clear()
 
 
 @pytest.mark.parametrize(
@@ -113,13 +61,10 @@ def test_retry_after_accepts_http_date() -> None:
     )
 
 
-def test_http_429_sets_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rate_limit_sets_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("providers.agy_quota_probe.time.monotonic", lambda: 1000.0)
-    headers = Message()
-    headers["Retry-After"] = "90"
-    error = HTTPError("https://example.test", 429, "rate limited", headers, None)
 
-    agy_quota_probe._handle_http_error(error)
+    agy_quota_probe._set_rate_limit_backoff("90")
 
     assert agy_quota_probe._rate_limit_until_monotonic == 1090.0
 
@@ -133,20 +78,6 @@ def test_shorter_retry_after_does_not_shorten_existing_backoff(
     agy_quota_probe._set_rate_limit_backoff("60")
 
     assert agy_quota_probe._rate_limit_until_monotonic == 4600.0
-
-
-def test_post_json_http_429_starts_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    headers = Message()
-    headers["Retry-After"] = "90"
-
-    def raise_rate_limit(request: Request, timeout: float = 0.0) -> object:  # noqa: ARG001
-        raise HTTPError(request.full_url, 429, "rate limited", headers, None)
-
-    monkeypatch.setattr("providers.agy_quota_probe.time.monotonic", lambda: 1000.0)
-    monkeypatch.setattr(agy_quota_probe, "urlopen", raise_rate_limit)
-
-    assert agy_quota_probe._post_json("https://example.test", "token", {}, 1.0) is None
-    assert agy_quota_probe._rate_limit_until_monotonic == 1090.0
 
 
 # --- find_agy (unchanged behavior) -----------------------------------------
@@ -188,153 +119,6 @@ def test_find_agy_returns_none_when_all_paths_miss(
     )
 
     assert agy_quota_probe.find_agy() is None
-
-
-# --- token freshness + refresh --------------------------------------------
-
-
-def test_quota_url_matches_current_cli_backend() -> None:
-    assert _QUOTA_URL == (
-        "https://daily-cloudcode-pa.googleapis.com/"
-        "v1internal:retrieveUserQuotaSummary"
-    )
-
-
-def test_resolve_access_token_uses_disk_token_when_not_expired(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path, access_token="fresh-from-disk")
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    urlopen, visited = _build_urlopen({})
-    monkeypatch.setattr(agy_quota_probe, "urlopen", urlopen)
-
-    assert agy_quota_probe._resolve_access_token(15.0) == "fresh-from-disk"
-    assert visited == []  # no refresh, no API call
-
-
-def test_resolve_access_token_falls_back_to_windows_credential(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", Path("missing-antigravity-token"))
-    monkeypatch.setattr(sys, "platform", "win32")
-    credential_payload = {
-        "token": {
-            "access_token": "fresh-from-credential-manager",
-            "expiry": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
-        }
-    }
-    calls: list[None] = []
-
-    def read_credential() -> object:
-        calls.append(None)
-        return credential_payload
-
-    monkeypatch.setattr(agy_quota_probe, "_read_windows_credential", read_credential)
-
-    assert agy_quota_probe._resolve_access_token(15.0) == "fresh-from-credential-manager"
-    assert calls == [None]
-
-
-def test_resolve_access_token_prefers_macos_keychain(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path, access_token="stale-file-token")
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    credential_payload = {
-        "token": {
-            "access_token": "fresh-from-keychain",
-            "expiry": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
-        }
-    }
-    monkeypatch.setattr(
-        agy_quota_probe,
-        "_read_macos_credential",
-        lambda: credential_payload,
-    )
-
-    assert agy_quota_probe._resolve_access_token(15.0) == "fresh-from-keychain"
-
-
-def test_resolve_access_token_falls_back_when_macos_keychain_is_unusable(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path, access_token="fresh-from-file")
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(agy_quota_probe, "_read_macos_credential", lambda: None)
-
-    assert agy_quota_probe._resolve_access_token(15.0) == "fresh-from-file"
-
-
-def test_parse_keyring_secret_reads_go_keyring_base64_json() -> None:
-    payload = {
-        "token": {
-            "access_token": "credential-token",
-            "expiry": "2030-01-01T00:00:00Z",
-        }
-    }
-    encoded = b"go-keyring-base64:" + b64encode(json.dumps(payload).encode("utf-8"))
-
-    assert agy_quota_probe._parse_keyring_secret(encoded) == payload
-
-
-def test_parse_keyring_secret_rejects_invalid_base64() -> None:
-    assert agy_quota_probe._parse_keyring_secret(b"go-keyring-base64:not base64") is None
-
-
-def test_parse_windows_credential_blob_reads_utf16le_json() -> None:
-    payload = {"token": {"access_token": "credential-token", "expiry": "2030-01-01T00:00:00Z"}}
-    blob = json.dumps(payload).encode("utf-16-le")
-
-    assert agy_quota_probe._parse_windows_credential_blob(blob) == payload
-
-
-def test_user_agent_uses_current_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
-    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
-
-    assert agy_quota_probe._user_agent() == "antigravity/1.11.3 Windows/AMD64"
-
-
-def test_resolve_access_token_refreshes_when_expired(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path, expiry=datetime.now(UTC) - timedelta(minutes=5))
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    urlopen, visited = _build_urlopen(
-        {_TOKEN_URL: {"access_token": "refreshed-token", "expires_in": 3600}}
-    )
-    monkeypatch.setattr(agy_quota_probe, "urlopen", urlopen)
-
-    assert agy_quota_probe._resolve_access_token(15.0) == "refreshed-token"
-    assert visited[0][0] == _TOKEN_URL
-    # The refreshed token is cached for subsequent probes.
-    assert agy_quota_probe._token_cache.get("access_token") == "refreshed-token"
-
-    # A second resolution reuses the cache without hitting the network again.
-    visited.clear()
-    assert agy_quota_probe._resolve_access_token(15.0) == "refreshed-token"
-    assert visited == []
-
-
-def test_refresh_token_returns_none_on_http_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def raise_error(request: Request, timeout: float = 0.0) -> object:  # noqa: ARG001
-        raise URLError("boom")
-
-    monkeypatch.setattr(agy_quota_probe, "urlopen", raise_error)
-
-    assert agy_quota_probe._refresh_token("rt", 15.0) is None
 
 
 # --- response parsing ------------------------------------------------------
@@ -498,93 +282,302 @@ def test_build_result_splits_gemini_and_claude_gpt_groups() -> None:
     assert result.groups[1].models == ["Claude Opus", "Claude Sonnet", "GPT-OSS"]
 
 
-# --- probe_quota end-to-end (mocked HTTP) ----------------------------------
+# --- probe_quota end-to-end (mocked agy subprocess) -------------------------
+
+def _cli_bucket(
+    bucket_id: str,
+    window: str,
+    remaining: float,
+    reset_time: str | None,
+    *,
+    disabled: bool = False,
+) -> dict[str, object]:
+    bucket: dict[str, object] = {
+        "id": bucket_id,
+        "name": "Weekly Limit Remaining" if window == "weekly" else "Five Hour Limit Remaining",
+        "description": "free text the probe ignores",
+        "window": window,
+    }
+    if disabled:
+        bucket["disabled"] = True
+    bucket["remaining_fraction"] = remaining
+    if reset_time is not None:
+        bucket["reset_time"] = reset_time
+    return bucket
 
 
-def test_probe_quota_returns_none_without_token_file(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", tmp_path / "missing-token")
-    monkeypatch.setattr(agy_quota_probe, "_read_windows_credential", lambda: None)
-    urlopen, visited = _build_urlopen({})
-    monkeypatch.setattr(agy_quota_probe, "urlopen", urlopen)
-
-    assert agy_quota_probe.probe_quota() is None
-    assert visited == []
-
-
-def test_probe_quota_refreshes_then_fetches_quota(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path, expiry=datetime.now(UTC) - timedelta(minutes=5))
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    quota_payload = _groups_payload(
-        [_gemini_group([_bucket(remaining=0.8328, bucket_id="weekly")])], wrap="response"
-    )
-    urlopen, visited = _build_urlopen(
+def _usage_payload(*, disabled_claude: bool = True) -> dict[str, object]:
+    """Same shape as the real ``agy usage --json`` stdout (agy 1.6.1)."""
+    reset = (datetime.now(UTC) + timedelta(hours=1, minutes=40, seconds=30)).isoformat()
+    weekly_reset = (datetime.now(UTC) + timedelta(days=5, hours=18)).isoformat()
+    groups = [
         {
-            _TOKEN_URL: {"access_token": "refreshed-token", "expires_in": 3600},
-            _QUOTA_URL: quota_payload,
-        }
-    )
-    monkeypatch.setattr(agy_quota_probe, "urlopen", urlopen)
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Neon, Gemini Carbon",
+            "buckets": [
+                _cli_bucket("gemini-weekly", "weekly", 0.5439007878303528, weekly_reset),
+                _cli_bucket("gemini-5h", "5h", 0.750296950340271, reset),
+            ],
+        },
+        {
+            "name": "Claude and GPT models",
+            "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            "buckets": [
+                _cli_bucket("3p-weekly", "weekly", 0, weekly_reset),
+                _cli_bucket("3p-5h", "5h", 1, None, disabled=disabled_claude),
+            ],
+        },
+    ]
+    return {
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "response": "Gemini Models\tWeekly Limit Remaining\t54%\n",
+        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "command": {"name": "usage", "data": {"description": "ignored", "groups": groups}},
+    }
+
+
+def _arm_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stdout: str | None = None,
+    returncode: int = 0,
+    stderr: str = "",
+    version: str = "1.6.1",
+    login_status: tuple[int, str] = (0, "Signed in as someone (Google OAuth)."),
+    usage_error: BaseException | None = None,
+) -> list[list[str]]:
+    """Replace subprocess.run so no real agy, network or model is ever touched."""
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        assert kwargs["timeout"] is not None and float(str(kwargs["timeout"])) > 0
+        assert "creationflags" in kwargs
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        if command[1:] == ["--version"]:
+            return subprocess.CompletedProcess(command, 0, version, "")
+        if command[1:] == ["login", "--status"]:
+            code, text = login_status
+            return subprocess.CompletedProcess(command, code, text, "")
+        if usage_error is not None:
+            raise usage_error
+        return subprocess.CompletedProcess(
+            command, returncode, json.dumps(_usage_payload()) if stdout is None else stdout, stderr
+        )
+
+    monkeypatch.setattr(agy_quota_probe, "find_agy", lambda: _FAKE_AGY[0])
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def _usage_calls(calls: list[list[str]]) -> list[list[str]]:
+    return [c for c in calls if "--version" not in c and "login" not in c]
+
+
+def test_probe_quota_parses_official_cli_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _arm_cli(monkeypatch)
 
     result = agy_quota_probe.probe_quota()
 
     assert result is not None
-    assert result.groups[0].name == "GEMINI MODELS"
-    assert result.groups[0].weekly.remaining_percent == pytest.approx(83.28)
-    # Two calls: refresh then quota; the quota call carried the refreshed token.
-    assert [url for url, _auth in visited] == [_TOKEN_URL, _QUOTA_URL]
-    assert visited[1][1] == "Bearer refreshed-token"
+    assert [group.name for group in result.groups] == ["GEMINI MODELS", "CLAUDE AND GPT MODELS"]
+    gemini, claude = result.groups
+    assert gemini.weekly.remaining_percent == pytest.approx(54.39007878303528)
+    assert gemini.five_hour.remaining_percent == pytest.approx(75.0296950340271)
+    assert gemini.five_hour.resets_in_minutes in (99, 100)
+    assert gemini.five_hour.resets_in is not None
+    assert gemini.weekly.resets_in_minutes is not None and gemini.weekly.resets_in_minutes > 7000
+    assert claude.weekly.remaining_percent == 0.0
+    # The disabled 3p-5h bucket is skipped, so that window is reported as full.
+    assert claude.five_hour == AgyQuotaWindow(100.0, None, None)
+    usage = _usage_calls(calls)
+    assert len(usage) == 1
+    assert usage[0][0] == _FAKE_AGY[0]
+    assert usage[0][-2:] == ["usage", "--json"]
 
 
-def test_probe_quota_returns_none_on_http_failure(
+def test_probe_quota_matches_the_previous_api_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same data through the old camelCase API shape and the CLI shape gives one result."""
+    _arm_cli(monkeypatch)
+    from_cli = agy_quota_probe.probe_quota()
+    payload = _usage_payload()
+    command = payload["command"]
+    assert isinstance(command, dict)
+    cli_groups = command["data"]["groups"]
+    api_groups = [
+        {
+            "displayName": group["name"],
+            "buckets": [
+                {
+                    "bucketId": bucket["id"],
+                    "displayName": bucket["name"],
+                    "window": bucket["window"],
+                    "remainingFraction": bucket["remaining_fraction"],
+                    **({"resetTime": bucket["reset_time"]} if "reset_time" in bucket else {}),
+                    **({"disabled": True} if bucket.get("disabled") else {}),
+                }
+                for bucket in group["buckets"]
+            ],
+        }
+        for group in cli_groups
+    ]
+    groups_raw = agy_quota_probe._extract_groups({"groups": api_groups})
+    assert groups_raw is not None
+    from_api = agy_quota_probe._build_result(groups_raw)
+
+    assert from_cli is not None and from_api is not None
+    assert from_cli.groups == from_api.groups
+
+
+def test_probe_quota_treats_every_disabled_bucket_as_full(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path)  # not expired, so only the quota call is attempted
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
+    payload = _usage_payload()
+    command = payload["command"]
+    assert isinstance(command, dict)
+    for group in command["data"]["groups"]:
+        for bucket in group["buckets"]:
+            bucket["disabled"] = True
+    _arm_cli(monkeypatch, stdout=json.dumps(payload))
 
-    def raise_error(request: Request, timeout: float = 0.0) -> object:  # noqa: ARG001
-        raise URLError("offline")
+    result = agy_quota_probe.probe_quota()
 
-    monkeypatch.setattr(agy_quota_probe, "urlopen", raise_error)
+    assert result is not None
+    assert all(
+        group.weekly == AgyQuotaWindow(100.0, None, None)
+        and group.five_hour == AgyQuotaWindow(100.0, None, None)
+        for group in result.groups
+    )
+
+
+def test_probe_quota_falls_back_to_print_mode_on_old_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _arm_cli(monkeypatch, version="1.5.9")
+
+    result = agy_quota_probe.probe_quota()
+
+    assert result is not None
+    usage = _usage_calls(calls)
+    assert len(usage) == 1
+    assert usage[0][1:5] == ["-p", "/usage", "--output-format", "json"]
+    assert "usage" not in usage[0][1:2]
+
+
+def test_probe_quota_uses_print_mode_when_version_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _arm_cli(monkeypatch, version="no version here")
+
+    assert agy_quota_probe.probe_quota() is not None
+    assert "-p" in _usage_calls(calls)[0]
+
+
+def test_probe_quota_returns_none_when_agy_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _arm_cli(monkeypatch)
+    monkeypatch.setattr(agy_quota_probe, "find_agy", lambda: None)
+
+    assert agy_quota_probe.probe_quota() is None
+    assert calls == []
+
+
+def test_probe_quota_rejects_non_positive_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _arm_cli(monkeypatch)
+
+    assert agy_quota_probe.probe_quota(0) is None
+    assert calls == []
+
+
+def test_probe_quota_does_not_run_usage_when_signed_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _arm_cli(monkeypatch, login_status=(1, "Not signed in."))
+
+    assert agy_quota_probe.probe_quota() is None
+    assert _usage_calls(calls) == []
+
+
+def test_probe_quota_returns_none_on_non_zero_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _arm_cli(monkeypatch, returncode=1, stderr="Authentication required")
+
+    assert agy_quota_probe.probe_quota() is None
+    assert agy_quota_probe._rate_limit_until_monotonic == 0.0
+
+
+def test_probe_quota_non_zero_exit_with_rate_limit_text_starts_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("providers.agy_quota_probe.time.monotonic", lambda: 1000.0)
+    _arm_cli(monkeypatch, returncode=1, stderr="HTTP 429: RESOURCE_EXHAUSTED")
+
+    assert agy_quota_probe.probe_quota() is None
+    assert agy_quota_probe._rate_limit_until_monotonic == 1060.0
+
+
+@pytest.mark.parametrize("stdout", ["", "not json", "{broken", "[]", '"text"'])
+def test_probe_quota_returns_none_on_malformed_json(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    _arm_cli(monkeypatch, stdout=stdout)
 
     assert agy_quota_probe.probe_quota() is None
 
 
-def test_probe_quota_returns_none_when_response_has_no_groups(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "SUCCESS", "response": "text only"},
+        {"command": {"name": "usage"}},
+        {"command": {"name": "usage", "data": {"groups": []}}},
+        {"command": {"name": "usage", "data": {"groups": [{"name": "Other", "buckets": []}]}}},
+    ],
+)
+def test_probe_quota_returns_none_when_output_has_no_known_groups(
+    monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]
 ) -> None:
-    token_path = tmp_path / "antigravity-oauth-token"
-    _write_token(token_path)
-    monkeypatch.setattr(agy_quota_probe, "_TOKEN_PATH", token_path)
-    urlopen, _visited = _build_urlopen({_QUOTA_URL: {"unrelated": "payload"}})
-    monkeypatch.setattr(agy_quota_probe, "urlopen", urlopen)
+    _arm_cli(monkeypatch, stdout=json.dumps(payload))
 
     assert agy_quota_probe.probe_quota() is None
+
+
+def test_probe_quota_rejects_oversized_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agy_quota_probe, "_MAX_RESPONSE_BYTES", 64)
+    _arm_cli(monkeypatch)
+
+    assert agy_quota_probe.probe_quota() is None
+
+
+def test_probe_quota_returns_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    _arm_cli(monkeypatch, usage_error=subprocess.TimeoutExpired(["agy"], 1))
+
+    assert agy_quota_probe.probe_quota() is None
+
+
+def test_probe_quota_returns_none_when_agy_cannot_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    _arm_cli(monkeypatch, usage_error=OSError("cannot start"))
+
+    assert agy_quota_probe.probe_quota() is None
+
+
+def test_probe_quota_never_touches_credentials_or_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _arm_cli(monkeypatch)
+    for name in (
+        "_resolve_access_token",
+        "_read_token_file",
+        "_read_windows_credential",
+        "_read_macos_credential",
+        "_post_json",
+        "_refresh_token",
+        "urlopen",
+        "_CLIENT_ID",
+        "_CLIENT_SECRET",
+        "_USER_AGENT",
+    ):
+        assert not hasattr(agy_quota_probe, name), name
+
+    assert agy_quota_probe.probe_quota() is not None
 
 
 # --- load_quota + cache ----------------------------------------------------
-
-
-def test_unauthorized_response_discards_refreshed_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    agy_quota_probe._token_cache.update(access_token="rejected", expires_monotonic=999999)
-
-    def unauthorized(request: Request, timeout: float) -> None:
-        raise HTTPError(request.full_url, 401, "Unauthorized", Message(), None)
-
-    monkeypatch.setattr(agy_quota_probe, "urlopen", unauthorized)
-    assert agy_quota_probe._post_json(_QUOTA_URL, "rejected", {}, 1) is None
-    assert agy_quota_probe._token_cache == {}
 
 
 def test_non_utf8_cache_still_allows_a_fresh_probe(
@@ -663,3 +656,4 @@ def _result(fetched_at: datetime) -> AgyQuotaResult:
 
 def _unexpected_probe() -> AgyQuotaResult | None:
     raise AssertionError("fresh cache must not call probe_quota")
+

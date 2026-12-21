@@ -7,6 +7,9 @@
 
 ## [Unreleased]
 
+### 變更
+- Antigravity 額度改由官方 CLI 取得：執行 `agy usage --json`（agy 1.5.22 前退回 `agy -p /usage --output-format json`），兩者都不呼叫模型。依 Antigravity 條款第 6 條，agentdeck 不再讀取、刷新或轉送 Antigravity 的 OAuth token，也移除了 Credential Manager／token 檔讀取、內建 OAuth client 常數與直連 Google 內部額度端點的程式；額度群組、百分比與重置時間的解析不變。診斷與保活只確認 `agy` 執行檔存在，保活登入失敗後改為 `agy usage` 成功才重新嘗試。`SECURITY*.md` 同步移除相關端點與憑證段落。
+
 ### 修正
 - Antigravity 保活遇到登入失敗後，等儲存憑證改變才重試；只保存摘要，執行期間登入不封鎖新憑證，保留五小時派送冷卻。報表辨識現行模型尾碼與 gemini/ 價格鍵，補 Flash 3.8、Argon 4、Hydrogen 4 短名；狀態列新增 xhigh 兩語標籤。修正模型 enum 誤算輸入、思考／回覆欄位顛倒，缺回覆欄位時從總輸出扣除思考，並重建舊解析快取。移植上游 PR #318／#319 的保活部分及 #327／#328 的適用修正。
 - Codex 子代理不再因沒有父檔用量重播而整份漏算；保留重播排除與父檔缺失防護，更新解析與年度快取。Antigravity 狀態列分兩行顯示額度與模型／對話窗，重置時間帶當地時鐘，跨日補日期，窄終端保留降階。離線價目與報表短名補上 Fable 5.2。精簡模式補上讀一遍就懂、保留連接詞與避免行話的兩語規則，開場／提醒 hook 升至 1.5／1.3。移植上游 PR #306–#310 的適用修正。

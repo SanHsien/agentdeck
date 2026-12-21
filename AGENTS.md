@@ -11,7 +11,7 @@
 ## 硬性邊界
 
 - **Windows-only**：不要把 macOS menu bar、PyObjC、`.app` 或 macOS build 路徑重新接回正式產品。需要對照上游行為時讀 `reference/upstream-macos/`。
-- **不呼叫 Anthropic / OpenAI usage API**：Claude Code 與 Codex 額度讀本機資料。Antigravity 使用其 CLI 的本機登入身分查 Google 官方 quota endpoint，這是既有產品契約，不等同於 Claude / OpenAI usage API。
+- **不呼叫 Anthropic / OpenAI usage API**：Claude Code 與 Codex 額度讀本機資料。Antigravity 額度只執行官方 CLI 的 `agy usage --json`（舊版退回 `agy -p /usage --output-format json`），不讀取、不刷新、不轉送其 OAuth token（Antigravity 條款第 6 條，`GLOBAL_RULES.md` 第 14 條）。
 - **不碰真實使用者資料做測試**：測試不可寫入實際 `~/.claude/`、`~/.codex/`、`~/.cursor/` 或 Windows 排程；使用 fixture / temp path / monkeypatch。
 - **保留 AGPL 與 attribution**：不得移除 `LICENSE`、`NOTICE.md` 或上游著作權聲明。
 - **不提交私密資料**：token、OAuth credential、session、真實對話、個人專案紀錄、本機 cache / vendor binary 不得進 Git。
@@ -94,10 +94,10 @@ Claude Desktop ───────> plan-usage-history.json ──────
                                                          │
 Codex ~/.codex/* ───────> providers/codex_loader.py ─────┼─> state / wintray / TUI
                                                          │
-Antigravity CLI auth ───> providers/* Antigravity loader ┘
+Antigravity `agy usage --json` > providers/* Antigravity loader ┘
 ```
 
-Claude / Codex 的 quota path 是 local-first。Antigravity 是例外：quota 來源本來就是 Google 官方端點，但使用的是 Antigravity CLI 已保存的本機登入身分。
+Claude / Codex 的 quota path 是 local-first。Antigravity 是例外：額度要連網，但連線由官方 `agy` CLI 自己發出，agentdeck 只讀它的 stdout。
 
 ## 高風險模組
 
@@ -105,7 +105,7 @@ Claude / Codex 的 quota path 是 local-first。Antigravity 是例外：quota �
 |---|---|
 | `setup_hook.py` / `session_hooks.py` | 會修改使用者工具設定；必須有 backup / restore / idempotency，測試只用 temp path。 |
 | `providers/codex_loader.py` | Codex 本機資料契約與 `CODEX_HOME` 路徑處理；不要寫回 provider 資料。 |
-| Antigravity provider | Credential 只讀；不得把 token 寫 log / cache；刷新後的 access token 只留記憶體。 |
+| Antigravity provider | 只能經官方 `agy` CLI 取資料；不得讀取、刷新或轉送 OAuth token（含 Credential Manager、token 檔）；測試一律 mock subprocess，不得呼叫模型。 |
 | `wintray.py` | Windows tray / WebView2 orchestration；DPI 座標與 monitor work area 容易出錯，邏輯盡量下沉可測 leaf module。 |
 | `council/` | 會啟動 provider CLI；處理 subprocess lifecycle、取消、timeout、唯讀附件邊界時要補測試。 |
 | `persona_store.py` | 寫 Claude / Codex / Cursor agent 目錄；同名檔案必須先備份，回報實際寫入位置。 |

@@ -22,7 +22,7 @@
 
 **agentdeck** 是 Windows 專用的 AI coding cockpit。它把 Claude Code、Codex、Antigravity 與 Grok CLI 的額度狀態常駐在系統匣，也把多模型圓桌討論、可部署的 subagent 角色、工作續接與本機用量報告放在同一個工具裡。
 
-Claude Code、Codex 與 Grok CLI 的額度資料來自**本機既有檔案**，不呼叫 Anthropic、OpenAI 或 xAI 的用量 API；Antigravity 額度則使用 Antigravity CLI 已有的登入身分查詢 Google 官方額度端點。
+Claude Code、Codex 與 Grok CLI 的額度資料來自**本機既有檔案**，不呼叫 Anthropic、OpenAI 或 xAI 的用量 API；Antigravity 額度則執行官方 Antigravity CLI 的 `agy usage --json` 取得，agentdeck 不讀取、不刷新也不轉送任何 OAuth token。
 
 > **Windows-only fork。** 本 repo 衍生自 [`aqua5230/usage`](https://github.com/aqua5230/usage)，依 AGPL-3.0-only 獨立維護。macOS 支援已移除；需要 macOS 版請使用上游。
 
@@ -45,7 +45,7 @@ agentdeck 把這些狀態放回 Windows 桌面工作流：
 | **Quota cockpit** | Windows 系統匣常駐額度、重置倒數、burn rate、Context Window 提醒與 Claude/Codex 公開服務狀態。 |
 | **Claude Code / Codex 本機取數** | Claude 讀 statusLine hook 快照或 Claude Desktop 的本機方案用量紀錄；Codex 讀 `~/.codex/` 的 session / state 資料。查看額度本身不增加 LLM 用量。 |
 | **Grok CLI 本機取數** | 讀 `~/.grok/logs/unified.jsonl` 裡 Grok CLI 自己寫下的週額度快照與單次推理 token；不啟動 grok、不呼叫 xAI 用量 API。來源沒有 session／burn-rate，所以這張卡只有一條週額度。 |
-| **Antigravity 額度** | 使用 Antigravity CLI 已有的本機登入身分，向 Google 官方額度端點查詢；不消耗模型額度。 |
+| **Antigravity 額度** | 執行官方 CLI 的 `agy usage --json`（舊版 CLI 退回 `agy -p /usage --output-format json`）取得額度；不讀取任何 OAuth token，也不消耗模型額度。 |
 | **AI 圓桌討論** | 選擇參與者、模型、角色與辯論風格，多輪討論、插話、共識計票，並可附唯讀資料夾。 |
 | **AI 人才市場** | 開源角色定義放在 [`personas/`](personas/)；可部署到 Claude Code、Codex、Cursor，既有同名檔會先備份。 |
 | **工作流輔助** | 進度管家、Token Saver、Token 浪費健檢，以及可選的額度重置後 Windows 排程續跑。 |
@@ -81,7 +81,7 @@ agentdeck 是 local-first，但「local-first」不等於完全不連網。不�
 | Claude Code | 讀 `~/.claude/agentdeck-status.json`、Claude Desktop 的 `plan-usage-history.json` 與本機專案紀錄 | 否 |
 | Codex | 唯讀 `~/.codex/sessions/` / 本機 state 資料 | 否 |
 | Grok CLI | 唯讀 `~/.grok/logs/unified.jsonl` 與 `~/.grok/config.toml` | 否 |
-| Antigravity | 讀本機 CLI 登入身分後查 Google 官方額度端點 | 是 |
+| Antigravity | 執行官方 CLI `agy usage --json`，由 CLI 自行連線 | 是 |
 | 服務狀態 | Claude / OpenAI 公開 Statuspage | 是 |
 | 成本估算 | 公開價格表，本機快取；離線時可用內建 fallback | 是 |
 | 更新檢查 | 本 repo 的 GitHub Releases API | 是，可關閉 |

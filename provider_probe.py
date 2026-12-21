@@ -73,11 +73,12 @@ def collect_provider_health(*, now: float) -> list[provider_health.ProviderHealt
 
 
 def _antigravity_health(now: float) -> provider_health.ProviderHealth:
-    """Antigravity's facts come from a preference and a credential, not a file.
+    """Antigravity's facts come from a preference and the official CLI, not a file.
 
     The probe is deliberately not run here: --doctor must stay a read-only
-    report, and firing a network request would make the diagnostic itself a
-    reason the state changes.
+    report, and running the CLI (which reaches the network) would make the
+    diagnostic itself a reason the state changes. Only the lookup of the ``agy``
+    executable happens; no credential is read.
     """
     from providers import agy_quota_probe
     from state.menubar_prefs import _hide_agy_enabled
@@ -93,10 +94,8 @@ def _antigravity_health(now: float) -> provider_health.ProviderHealth:
 
     credentials_found = False
     try:
-        credentials_found = agy_quota_probe._has_usable_token(
-            agy_quota_probe._read_windows_credential()
-        ) or agy_quota_probe._has_usable_token(agy_quota_probe._read_token_file())
-    except Exception as exc:  # noqa: BLE001 - a broken credential store is a fact, not a crash
+        credentials_found = agy_quota_probe.find_agy() is not None
+    except Exception as exc:  # noqa: BLE001 - a broken PATH lookup is a fact, not a crash
         probe_error = probe_error or f"{type(exc).__name__}: {exc}"
 
     return provider_health.antigravity_health(

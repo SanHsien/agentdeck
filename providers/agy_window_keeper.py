@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -126,37 +125,23 @@ def _release() -> None:
         _ping_in_flight = False
 
 
-def _credential_fingerprint() -> str | None:
-    """Read the stored credential without resolving or refreshing it."""
-    token_data: object = agy_quota_probe._read_token_file()
-    if not agy_quota_probe._has_usable_token(token_data):
-        token_data = agy_quota_probe._read_windows_credential()
-    token = token_data.get("token") if isinstance(token_data, dict) else None
-    if not isinstance(token, dict):
-        return None
-    return hashlib.sha256(json.dumps(token, sort_keys=True).encode()).hexdigest()
-
-
-def _mark_cli_signed_out(before: str | None) -> None:
-    if _credential_fingerprint() != before:
-        return
+def _mark_cli_signed_out() -> None:
     with suppress(OSError):
         AGY_CLI_SIGNED_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         AGY_CLI_SIGNED_OUT_PATH.write_text(
-            json.dumps({"fingerprint": before}), encoding="utf-8",
+            json.dumps({"marked_at": time.time()}), encoding="utf-8",
         )
 
 
 def _cli_may_run() -> bool:
+    """Gate pings after an auth failure until the official CLI proves it is signed in.
+
+    The proof is a successful ``agy usage`` run (free, no model call, no credential
+    read), not a look at the stored token.
+    """
     if not AGY_CLI_SIGNED_OUT_PATH.exists():
         return True
-    try:
-        marker = json.loads(AGY_CLI_SIGNED_OUT_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
-        marker = {}
-    stored = marker.get("fingerprint") if isinstance(marker, dict) else None
-    current = _credential_fingerprint()
-    if current is None or current == stored:
+    if agy_quota_probe.probe_quota() is None:
         return False
     with suppress(OSError):
         AGY_CLI_SIGNED_OUT_PATH.unlink(missing_ok=True)
@@ -171,16 +156,15 @@ def _auth_failure(stdout: object, stderr: object) -> bool:
 def _run_agy_ping(agy_bin: str) -> None:
     if not _cli_may_run():
         return
-    before = _credential_fingerprint()
     try:
-        _run_agy_command(agy_bin, before)
+        _run_agy_command(agy_bin)
     except subprocess.TimeoutExpired as exc:
         if _auth_failure(exc.stdout, exc.stderr):
-            _mark_cli_signed_out(before)
+            _mark_cli_signed_out()
         raise
 
 
-def _run_agy_command(agy_bin: str, before: str | None) -> None:
+def _run_agy_command(agy_bin: str) -> None:
     result = subprocess.run(  # noqa: S603 - resolved local Antigravity CLI
         [agy_bin, "-p", "ok", "--model", AGY_MODEL],
         stdin=subprocess.DEVNULL,
@@ -193,7 +177,7 @@ def _run_agy_command(agy_bin: str, before: str | None) -> None:
         creationflags=creation_flags(),
     )
     if result.returncode != 0 and _auth_failure(result.stdout, result.stderr):
-        _mark_cli_signed_out(before)
+        _mark_cli_signed_out()
 
 
 def _ping_worker(started_at: float) -> None:

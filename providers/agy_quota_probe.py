@@ -4,78 +4,47 @@
 # Part of "usage". Free software licensed under the GNU Affero General Public
 # License v3.0 only; see the LICENSE file for full terms and the warranty disclaimer.
 
-"""Fetch Antigravity quota straight from the official Cloud Code quota API.
+"""Read Antigravity quota through the official ``agy`` CLI.
 
-Reads the OAuth token that the Antigravity CLI stores in the platform credential
-store (with its legacy token file as fallback), refreshes it through Google's
-token endpoint when stale, then POSTs the internal ``retrieveUserQuotaSummary``
-endpoint for the quota summary. No CLI is spawned, no screen text is parsed.
+Runs ``agy usage --json`` (``agy -p /usage --output-format json`` on builds older
+than 1.5.22) and parses the ``command.data`` groups it prints. Neither command calls
+a model, and this module never reads, refreshes or forwards the CLI's OAuth token:
+the CLI authenticates itself, we only read its stdout.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import platform
+import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
-import urllib.parse
-from base64 import b64decode
-from binascii import Error as Base64Error
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from subprocess_utils import creation_flags
 
 CACHE_PATH = Path(os.path.expanduser("~/.agentdeck/agy_quota_cache.json"))
-# Legacy OAuth token written by older Antigravity CLI versions. Read-only: we
-# never write back here (that is the CLI's home and could corrupt its login).
-_TOKEN_PATH = Path(os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token"))
-_KEYCHAIN_SERVICE = "gemini"
-_KEYCHAIN_ACCOUNT = "antigravity"
-_KEYRING_BASE64_PREFIX = "go-keyring-base64:"
-
-_TOKEN_URL = "https://oauth2.googleapis.com/token"
-_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-# Antigravity's installed-app public client constants (same values quotio ships).
-#
-# Plain text on purpose. Under RFC 8252 an app installed on a user's machine
-# cannot keep a client secret confidential, so this is a public client, not a
-# security boundary. It is not the user's credential and grants nothing on its
-# own -- the authorization comes from the Antigravity OAuth token already on
-# their machine. Secret scanners flag the GOCSPX- prefix here by design; see
-# SECURITY.md. If Google rotates these, the token request fails, the probe
-# returns None, and only Antigravity quota disappears.
-_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-_CLIENT_SECRET = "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"
+# ``agy usage`` landed in agy 1.5.22. An older build would take ``usage`` as a prompt
+# and call the model, so the subcommand is used only after ``agy --version`` confirms it.
+_USAGE_SUBCOMMAND_MIN_VERSION = (1, 5, 22)
+_usage_subcommand_support: dict[tuple[str, int], bool] = {}
+_AUX_COMMAND_TIMEOUT_SECONDS = 5.0
+# The CLI prints a small JSON document; cap the read so a broken run cannot make us
+# buffer an unbounded response.
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_RATE_LIMIT_PATTERN = re.compile(
+    r"\b429\b|rate.?limit|too many requests|resource.?exhausted", re.IGNORECASE
+)
 
 _DEFAULT_RETRY_AFTER_SECONDS = 60.0
 _MAX_RETRY_AFTER_SECONDS = 3600.0
 _rate_limit_until_monotonic = 0.0
-
-
-def _user_agent() -> str:
-    """Build the Antigravity client identifier for the host platform."""
-    return f"antigravity/1.11.3 {platform.system()}/{platform.machine()}"
-
-
-_USER_AGENT = _user_agent()
-# Both endpoints return small JSON objects; cap the read so a broken or hostile
-# endpoint cannot make us buffer an unbounded response.
-_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-
-# In-memory cache of a refreshed access token so each probe does not re-refresh.
-# Holds {"access_token": str, "expires_monotonic": float}.
-_token_cache: dict[str, object] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,13 +75,21 @@ class AgyQuotaResult:
 
 
 def probe_quota(timeout_seconds: float = 15) -> AgyQuotaResult | None:
-    """Fetch the quota summary via the Cloud Code API, returning no result on failure."""
+    """Fetch the quota summary from the official CLI, returning no result on failure."""
     if timeout_seconds <= 0:
         return None
-    access_token = _resolve_access_token(timeout_seconds)
-    if access_token is None:
+    agy = find_agy()
+    if agy is None:
         return None
-    raw = _post_json(_QUOTA_URL, access_token, {}, timeout_seconds)
+    deadline = time.monotonic() + timeout_seconds
+    if cli_login_status(agy, min(_AUX_COMMAND_TIMEOUT_SECONDS, timeout_seconds)) is False:
+        # Signed out: ``agy usage`` could open a browser sign-in page, so do not run it.
+        return None
+    subcommand = _supports_usage_subcommand(agy, min(_AUX_COMMAND_TIMEOUT_SECONDS, timeout_seconds))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    raw = _run_usage_command(agy, remaining, subcommand)
     if raw is None:
         return None
     groups_raw = _extract_groups(raw)
@@ -126,9 +103,14 @@ def find_agy() -> str | None:
     path = shutil.which("agy")
     if path is not None:
         return path
-    for candidate in ("~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"):
+    for candidate in (
+        "~/.local/bin/agy",
+        "~/AppData/Local/agy/bin/agy.exe",
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+    ):
         expanded = os.path.expanduser(candidate)
-        if os.access(expanded, os.X_OK):
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
             return expanded
     return None
 
@@ -148,262 +130,101 @@ def load_quota(max_age_minutes: float = 5) -> AgyQuotaResult | None:
     return probed
 
 
-def _resolve_access_token(timeout: float) -> str | None:
-    """Return a usable access token, refreshing when stale.
-
-    Prefer a refreshed token still held in memory, then the on-disk token if its
-    expiry is comfortably in the future, otherwise refresh via the token
-    endpoint. Falls back to the on-disk access token (possibly expired) only if a
-    refresh is impossible, so a 401 surfaces naturally.
-    """
-    cached_token = _token_cache.get("access_token")
-    cached_expiry = _token_cache.get("expires_monotonic")
-    if (
-        isinstance(cached_token, str)
-        and isinstance(cached_expiry, (int, float))
-        and time.monotonic() < float(cached_expiry) - 60
-    ):
-        return cached_token
-
-    token_data: object = None
-    if sys.platform == "darwin":
-        token_data = _read_macos_credential()
-    if not _has_usable_token(token_data):
-        token_data = _read_token_file()
-    if not _has_usable_token(token_data) and sys.platform == "win32":
-        token_data = _read_windows_credential()
-    if not isinstance(token_data, dict):
-        return None
-    token = token_data.get("token")
-    if not isinstance(token, dict):
-        return None
-    access_token = token.get("access_token")
-    expiry = token.get("expiry")
-    if (
-        isinstance(access_token, str)
-        and isinstance(expiry, str)
-        and _seconds_until(expiry) > 60
-    ):
-        return access_token
-
-    refresh_token = token.get("refresh_token")
-    if not isinstance(refresh_token, str) or not refresh_token:
-        return access_token if isinstance(access_token, str) else None
-    refreshed = _refresh_token(refresh_token, timeout)
-    if refreshed is None:
-        return access_token if isinstance(access_token, str) else None
-    new_token, expires_in = refreshed
-    _token_cache["access_token"] = new_token
-    _token_cache["expires_monotonic"] = time.monotonic() + float(expires_in)
-    return new_token
-
-
-def _read_token_file() -> object:
-    """Read and parse the Antigravity OAuth token file (never writes back)."""
+def cli_login_status(agy: str, timeout: float) -> bool | None:
+    """Return whether ``agy login --status`` reports a session, or None when unknown."""
     try:
-        with _TOKEN_PATH.open(encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return None
-
-
-def _read_macos_credential() -> object:
-    """Read the current Antigravity OAuth credential from macOS Keychain."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        completed = subprocess.run(
-            [
-                "security",
-                "find-generic-password",
-                "-a",
-                _KEYCHAIN_ACCOUNT,
-                "-s",
-                _KEYCHAIN_SERVICE,
-                "-w",
-            ],
+        completed = subprocess.run(  # noqa: S603 - resolved local Antigravity CLI
+            [agy, "login", "--status"],
             check=False,
             capture_output=True,
-            timeout=5,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
             creationflags=creation_flags(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if completed.returncode != 0:
-        return None
-    return _parse_keyring_secret(completed.stdout)
-
-
-def _parse_keyring_secret(secret: bytes) -> object:
-    """Parse JSON stored directly or through go-keyring's Base64 wrapper."""
-    prefix = _KEYRING_BASE64_PREFIX.encode("ascii")
-    payload = secret.strip()
-    if payload.startswith(prefix):
-        try:
-            payload = b64decode(payload[len(prefix) :], validate=True)
-        except (Base64Error, ValueError):
-            return None
-    try:
-        return json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-
-
-def _has_usable_token(token_data: object) -> bool:
-    """Return whether a token payload has the fields needed to resolve access."""
-    if not isinstance(token_data, dict):
+    if completed.returncode == 0:
+        return True
+    output = f"{completed.stdout or ''}\n{completed.stderr or ''}".lower()
+    if completed.returncode == 1 and "not signed in" in output:
         return False
-    token = token_data.get("token")
-    if not isinstance(token, dict):
-        return False
-    access_token = token.get("access_token")
-    expiry = token.get("expiry")
-    return (
-        isinstance(access_token, str)
-        and bool(access_token)
-        and isinstance(expiry, str)
-        and _parse_timestamp(expiry) is not None
-    )
-
-
-def _windows_ctypes() -> tuple[Any, Any]:
-    """Lazily import Windows-only ctypes helpers so this module stays portable."""
-    import ctypes
-    from ctypes import wintypes
-
-    return ctypes, wintypes
-
-
-def _read_windows_credential() -> object:
-    """Read the Antigravity OAuth credential from Windows Credential Manager.
-
-    Read-only: we never write back to Credential Manager (that is the CLI's
-    home and changing it would risk corrupting its login).
-    """
-    if sys.platform != "win32":
-        return None
-
-    ctypes, wintypes = _windows_ctypes()
-
-    class _Credential(ctypes.Structure):  # type: ignore[name-defined, misc]
-        _fields_ = [
-            ("Flags", wintypes.DWORD),
-            ("Type", wintypes.DWORD),
-            ("TargetName", wintypes.LPWSTR),
-            ("Comment", wintypes.LPWSTR),
-            ("LastWritten", wintypes.FILETIME),
-            ("CredentialBlobSize", wintypes.DWORD),
-            ("CredentialBlob", ctypes.POINTER(wintypes.BYTE)),
-            ("Persist", wintypes.DWORD),
-            ("AttributeCount", wintypes.DWORD),
-            ("Attributes", wintypes.LPVOID),
-            ("TargetAlias", wintypes.LPWSTR),
-            ("UserName", wintypes.LPWSTR),
-        ]
-
-    credential = ctypes.POINTER(_Credential)()
-    cred_read = ctypes.windll.advapi32.CredReadW
-    cred_read.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(ctypes.POINTER(_Credential)),
-    ]
-    cred_read.restype = wintypes.BOOL
-    if not cred_read("gemini:antigravity", 1, 0, ctypes.byref(credential)):
-        return None
-    try:
-        size = credential.contents.CredentialBlobSize
-        blob = ctypes.string_at(credential.contents.CredentialBlob, size)
-    finally:
-        ctypes.windll.advapi32.CredFree(credential)
-    return _parse_windows_credential_blob(blob)
-
-
-def _parse_windows_credential_blob(blob: bytes) -> object:
-    """Parse a CredentialBlob, normally UTF-16LE JSON written by the CLI."""
-    parsed = _parse_keyring_secret(blob)
-    if parsed is not None:
-        return parsed
-    for encoding in ("utf-16-le", "utf-8"):
-        try:
-            return json.loads(blob.decode(encoding).lstrip("\ufeff").rstrip("\x00"))
-        except (UnicodeDecodeError, ValueError):
-            continue
     return None
 
 
-def _refresh_token(refresh_token: str, timeout: float) -> tuple[str, int] | None:
-    """Exchange a refresh token for a fresh access token via the token endpoint."""
-    body = urllib.parse.urlencode(
-        {
-            "client_id": _CLIENT_ID,
-            "client_secret": _CLIENT_SECRET,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }
-    ).encode("utf-8")
-    request = Request(
-        _TOKEN_URL,
-        data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
+def _supports_usage_subcommand(agy: str, timeout: float) -> bool:
+    """Whether this agy build has the ``usage`` subcommand, cached per executable."""
+    try:
+        key = (agy, os.stat(agy).st_mtime_ns)
+    except OSError:
+        return False
+    cached = _usage_subcommand_support.get(key)
+    if cached is not None:
+        return cached
+    try:
+        completed = subprocess.run(  # noqa: S603 - resolved local Antigravity CLI
+            [agy, "--version"],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            creationflags=creation_flags(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode != 0:
+        return False
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", completed.stdout or "")
+    if match is None:
+        return False
+    supported = tuple(int(part) for part in match.groups()) >= _USAGE_SUBCOMMAND_MIN_VERSION
+    _usage_subcommand_support[key] = supported
+    return supported
+
+
+def _run_usage_command(agy: str, timeout: float, subcommand: bool) -> object:
+    """Run the usage command and return ``command.data`` from its JSON, or None."""
+    log_path = CACHE_PATH.parent / "agy_usage_cli.log"
+    with suppress(OSError):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    # --log-file is a global flag: it must come before the subcommand. Reusing one file
+    # keeps every probe from leaving a new log in the CLI's own log directory.
+    command = (
+        [agy, "--log-file", str(log_path), "usage", "--json"]
+        if subcommand
+        else [agy, "-p", "/usage", "--output-format", "json", "--log-file", str(log_path)]
     )
     try:
-        with urlopen(request, timeout=timeout) as response:
-            raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise ValueError("token response exceeds the size limit")
-        payload = json.loads(raw)
-    except HTTPError as exc:
-        _handle_http_error(exc)
+        completed = subprocess.run(  # noqa: S603 - resolved local Antigravity CLI
+            command,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            creationflags=creation_flags(),
+        )
+    except (OSError, subprocess.SubprocessError):
         return None
-    except (URLError, OSError, ValueError):
+    stdout = completed.stdout or ""
+    if completed.returncode != 0:
+        if _RATE_LIMIT_PATTERN.search(f"{stdout}\n{completed.stderr or ''}"):
+            _set_rate_limit_backoff(None)
+        return None
+    if len(stdout.encode("utf-8")) > _MAX_RESPONSE_BYTES:
+        return None
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
         return None
     if not isinstance(payload, dict):
         return None
-    access_token = payload.get("access_token")
-    expires_in = payload.get("expires_in")
-    if not isinstance(access_token, str) or isinstance(expires_in, bool):
-        return None
-    if not isinstance(expires_in, (int, float)):
-        return None
-    return access_token, int(expires_in)
-
-
-def _post_json(url: str, access_token: str, body: dict[str, object], timeout: float) -> object:
-    """POST a JSON body with the bearer token; return parsed JSON or None on failure."""
-    request = Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "User-Agent": _USER_AGENT,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        if len(raw) > _MAX_RESPONSE_BYTES:
-            raise ValueError("quota response exceeds the size limit")
-        return json.loads(raw)
-    except HTTPError as exc:
-        _handle_http_error(exc)
-        if exc.code == 401:
-            _token_cache.clear()
-        return None
-    except (URLError, OSError, ValueError):
-        return None
-
-
-def _handle_http_error(exc: HTTPError) -> None:
-    """Start a bounded in-memory backoff after an HTTP 429 response."""
-    if exc.code != 429:
-        return
-    retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
-    _set_rate_limit_backoff(retry_after)
+    command_info = payload.get("command")
+    return command_info.get("data") if isinstance(command_info, dict) else None
 
 
 def _set_rate_limit_backoff(retry_after: str | None) -> None:
@@ -582,12 +403,6 @@ def _bucket_reset_time(bucket: dict[str, object]) -> str | None:
     return None
 
 
-def _seconds_until(expiry: str) -> float:
-    parsed = _parse_timestamp(expiry)
-    if parsed is None:
-        return -1.0
-    return (parsed - datetime.now(UTC)).total_seconds()
-
 
 def _minutes_until(reset_time: str) -> int | None:
     parsed = _parse_timestamp(reset_time)
@@ -753,3 +568,4 @@ def _window_from_payload(payload: object) -> AgyQuotaWindow | None:
         resets_in=resets_in,
         resets_in_minutes=resets_in_minutes,
     )
+
