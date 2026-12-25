@@ -6,7 +6,15 @@
 
 ### Put Claude Code, Codex, Antigravity, and Grok CLI quota, collaboration tools, and reports in the Windows system tray
 
-[繁體中文](README.md) · English &nbsp;|&nbsp; [Project site](https://sanhsien.github.io/agentdeck/)
+[繁體中文](README.md) · English
+
+> [!WARNING]
+> **This project is unmaintained as of 2026-12-26. The repository is archived (read-only) and the project site is closed.** It gets no more fixes, price updates or changes for new tool versions. New installations are not recommended.
+>
+> - **Why**: the maintainer rarely uses it, and keeping up with upstream takes real work.
+> - **What to use instead**: for quota monitoring, use the upstream project, [`aqua5230/usage`](https://github.com/aqua5230/usage), which supports Windows too. To have several models discuss one question, use the `meet` command of [agent-relay](https://github.com/SanHsien/agent-relay); it has no window.
+> - **If you only want the small features**: terse replies, session handover and the status line can be installed on their own; see [`standalone/`](standalone/README.md).
+> - **To remove it**: turn off start at login, terse mode and similar features in the app menu, then delete the program folder. If `~/.claude/settings.json` or `~/.codex/hooks.json` still has entries starting with `agentdeck-`, remove them as well: deleting the files while the settings still point to them can make Claude Code block messages. Settings and caches are in `~/.agentdeck`.
 
 [![Release](https://img.shields.io/github/v/release/SanHsien/agentdeck?sort=semver&color=ff8c42)](https://github.com/SanHsien/agentdeck/releases/latest)
 [![CI](https://github.com/SanHsien/agentdeck/actions/workflows/check.yml/badge.svg)](https://github.com/SanHsien/agentdeck/actions/workflows/check.yml)

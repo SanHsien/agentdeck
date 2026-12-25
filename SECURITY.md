@@ -1,5 +1,7 @@
 # 安全政策
 
+> 本專案自 2026-12-26 起停止維護，repo 已封存。不再處理安全回報，也不會發布修正；若有疑慮請移除。
+
 > English version: [SECURITY.en.md](SECURITY.en.md)
 
 ## 回報安全漏洞

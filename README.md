@@ -6,7 +6,15 @@
 
 ### 把 Claude Code、Codex、Antigravity 與 Grok CLI 的額度、協作工具與報告集中到 Windows 系統匣
 
-繁體中文 · [English](README.en.md) &nbsp;|&nbsp; [介紹頁](https://sanhsien.github.io/agentdeck/)
+繁體中文 · [English](README.en.md)
+
+> [!WARNING]
+> **本專案自 2026-12-26 起停止維護，repo 已封存（唯讀），介紹網站也已關閉。** 不會再修正問題、更新價格資料或跟進各家工具改版，不建議新安裝。
+>
+> - **停止原因**：維護者已很少使用，而跟進上游的維護量不小。
+> - **替代做法**：額度監看可改用上游 [`aqua5230/usage`](https://github.com/aqua5230/usage)，它也支援 Windows。讓多個模型討論同一題，可改用 [agent-relay](https://github.com/SanHsien/agent-relay) 的 `meet` 指令；它沒有視窗介面。
+> - **只想用小功能**：精簡回覆、接續上次進度、狀態列可單獨安裝，見 [`standalone/`](standalone/README.md)。
+> - **移除方式**：先在程式選單關閉開機啟動與省 token 模式等功能，再刪除程式資料夾。`~/.claude/settings.json`、`~/.codex/hooks.json` 若還有 `agentdeck-` 開頭的項目，請一併移除；只刪檔案、不移除設定，Claude Code 可能會擋下訊息。設定與快取在 `~/.agentdeck`。
 
 [![Release](https://img.shields.io/github/v/release/SanHsien/agentdeck?sort=semver&color=ff8c42)](https://github.com/SanHsien/agentdeck/releases/latest)
 [![CI](https://github.com/SanHsien/agentdeck/actions/workflows/check.yml/badge.svg)](https://github.com/SanHsien/agentdeck/actions/workflows/check.yml)

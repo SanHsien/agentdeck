@@ -9,6 +9,7 @@ versions follow [Semantic Versioning 2.0.0](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- Unmaintained as of 2026-12-26: the project site is closed and the repository is archived. See the README for the reason and alternatives. The unreleased changes below exist only in the source.
 - Antigravity quota now comes from the official CLI: agentdeck runs `agy usage --json` (falling back to `agy -p /usage --output-format json` before agy 1.5.22); neither calls a model. Per Antigravity terms section 6, agentdeck no longer reads, refreshes or forwards the Antigravity OAuth token, and the Credential Manager / token-file readers, the bundled OAuth client constants and the direct calls to Google's internal quota endpoint are gone; quota groups, percentages and reset times parse exactly as before. Diagnostics and the window keeper now only check that the `agy` executable exists, and after a keeper sign-in failure it retries only once `agy usage` succeeds. `SECURITY*.md` drops the matching endpoint and credential sections.
 
 ### Fixed

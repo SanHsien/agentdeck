@@ -8,6 +8,7 @@
 ## [Unreleased]
 
 ### 變更
+- 2026-12-26 起停止維護：關閉介紹網站並封存 repo。原因與替代做法見 README。以下未發版的變更只在原始碼中。
 - Antigravity 額度改由官方 CLI 取得：執行 `agy usage --json`（agy 1.5.22 前退回 `agy -p /usage --output-format json`），兩者都不呼叫模型。依 Antigravity 條款第 6 條，agentdeck 不再讀取、刷新或轉送 Antigravity 的 OAuth token，也移除了 Credential Manager／token 檔讀取、內建 OAuth client 常數與直連 Google 內部額度端點的程式；額度群組、百分比與重置時間的解析不變。診斷與保活只確認 `agy` 執行檔存在，保活登入失敗後改為 `agy usage` 成功才重新嘗試。`SECURITY*.md` 同步移除相關端點與憑證段落。
 
 ### 修正

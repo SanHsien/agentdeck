@@ -1,5 +1,7 @@
 # Security Policy
 
+> This project is unmaintained as of 2026-12-26 and the repository is archived. Security reports are no longer handled and no fixes will be released. Remove it if you are concerned about a vulnerability.
+
 > 繁體中文版本：[SECURITY.md](SECURITY.md)
 
 ## Reporting a Vulnerability
